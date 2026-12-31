@@ -74,9 +74,10 @@ type Camera struct {
 
 	mu      sync.Mutex
 	users   int
-	fast    int           // users that want every frame; the rest (AcquireSlow) take one every slowEvery
-	sent    time.Time     // when the last frame went out, for the slow users
-	every   time.Duration // how often the slow users get one (SetSlowEvery); zero is slowEvery
+	fast    int                   // users that are watching; the rest (AcquireSlow) take a frame every slowEvery
+	paced   map[time.Duration]int // those of them that take a frame every so often (AcquireEvery) rather than each
+	sent    time.Time             // when the last frame went out, for the slow users
+	every   time.Duration         // how often the slow users get one (SetSlowEvery); zero is slowEvery
 	running bool
 	powered bool // the sensor is on (running, and not held off by the mute)
 	stop    chan struct{}
@@ -190,12 +191,18 @@ func Available() bool {
 // A muted device refuses: the mute button is the camera's off switch too. So does one whose shutter
 // is closed, on the devices that have one — there is nothing behind it to photograph, and saying so
 // is more use than powering the sensor up to stream a picture of a piece of plastic.
-func (c *Camera) Acquire() (release func(), err error) { return c.acquire(true) }
+func (c *Camera) Acquire() (release func(), err error) { return c.acquire(true, 0) }
+
+// AcquireEvery is Acquire for a user that takes no more than a frame every so often, a stream at its own rate:
+// while nobody wants every frame, the sensor's others are not copied for it.
+func (c *Camera) AcquireEvery(every time.Duration) (release func(), err error) {
+	return c.acquire(true, every)
+}
 
 // AcquireSlow is Acquire for a user that wants a frame now and then rather than every one: what
 // watches the room for somebody coming near. While only slow users hold the sensor, a frame goes out
 // every slowEvery, and the rest are not even copied; the exposure still follows every one.
-func (c *Camera) AcquireSlow() (release func(), err error) { return c.acquire(false) }
+func (c *Camera) AcquireSlow() (release func(), err error) { return c.acquire(false, 0) }
 
 // slowEvery is how often the slow users get a frame unless one asks for more (SetSlowEvery).
 const slowEvery = 500 * time.Millisecond
@@ -219,14 +226,21 @@ func (c *Camera) wanted(now time.Time) bool {
 	if every <= 0 {
 		every = slowEvery
 	}
-	if c.fast == 0 && now.Sub(c.sent) < every-every/8 {
+	fast := c.fast
+	for e, n := range c.paced {
+		if n > 0 {
+			every, fast = min(every, e), fast-n
+		}
+	}
+	if fast == 0 && now.Sub(c.sent) < every-every/8 {
 		return false
 	}
 	c.sent = now
 	return true
 }
 
-func (c *Camera) acquire(fast bool) (release func(), err error) {
+// acquire counts a user in: fast ones are watching, and take a frame every so often, or each one if every is 0.
+func (c *Camera) acquire(fast bool, every time.Duration) (release func(), err error) {
 	if !Available() {
 		return nil, errors.New("no camera on this device")
 	}
@@ -298,10 +312,17 @@ func (c *Camera) acquire(fast bool) (release func(), err error) {
 		return nil, c.wedged
 	}
 	c.users++
+	if every > 0 {
+		if c.paced == nil {
+			c.paced = map[time.Duration]int{}
+		}
+		c.paced[every]++
+	}
 	if fast {
 		c.fast++
 		liveUsers.Add(1)
 	}
+	c.setLiveEvery()
 	if c.idle != nil {
 		c.idle.Stop()
 		c.idle = nil
@@ -326,10 +347,14 @@ func (c *Camera) acquire(fast bool) (release func(), err error) {
 			c.mu.Lock()
 			defer c.mu.Unlock()
 			c.users--
+			if every > 0 {
+				c.paced[every]--
+			}
 			if fast {
 				c.fast--
 				liveUsers.Add(-1)
 			}
+			c.setLiveEvery()
 			if c.users == 0 {
 				c.idle = time.AfterFunc(linger, c.idleStop)
 			}
@@ -698,6 +723,27 @@ var gestureExposure atomic.Bool
 // liveUsers counts the users that want every frame (a picture being looked at): for them the exposure
 // follows the room at once, gestures or not.
 var liveUsers atomic.Int32
+
+// liveEvery is how often those users take a frame, the most frequent of them, for a sensor whose own rate can be
+// set to it; 0 when one takes every frame, or nobody is watching.
+var liveEvery atomic.Int64
+
+// setLiveEvery works liveEvery out again, with c.mu held.
+func (c *Camera) setLiveEvery() {
+	fast, every := c.fast, time.Duration(0)
+	for e, n := range c.paced {
+		if n > 0 {
+			fast -= n
+			if every == 0 || e < every {
+				every = e
+			}
+		}
+	}
+	if fast > 0 {
+		every = 0
+	}
+	liveEvery.Store(int64(every))
+}
 
 // SetGestureExposure holds the exposure still for a moment whenever the picture's brightness jumps
 // by half or more at once, while on.

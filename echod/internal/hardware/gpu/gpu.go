@@ -1162,7 +1162,7 @@ const (
 // tables on the GPU, and reads the result back. The result is a fresh slice the caller keeps.
 func Develop(raw []byte, w, h, bpl int, tables *[3][2048]uint8, blueFirst bool, out Output) ([]byte, error) {
 	size := map[Output]int{RGBA: w * h * 4, YUYV: w * h * 2, YUV420: w * h * 3 / 2}[out]
-	r, err := develop(raw, w, h, bpl, tables, blueFirst, uint32(out), size)
+	r, err := develop(raw, w, h, bpl, w, h, tables, blueFirst, uint32(out), size)
 	if err != nil {
 		return nil, err
 	}
@@ -1170,37 +1170,50 @@ func Develop(raw []byte, w, h, bpl int, tables *[3][2048]uint8, blueFirst bool, 
 	return append([]byte(nil), dev.out.mem[:size]...), nil
 }
 
-// dmabuf is the GPU's YUYV target the last DevelopDMABuf drew into, by the helper that made it.
-var dmabuf struct {
+// target is a buffer of the GPU's that the last development of its kind drew into, by the helper that made it.
+type target struct {
 	fd, stride int
 	w, h       int
 	by         *helper
 }
 
+// yuyvTarget and nv12Target are DevelopDMABuf's and DevelopNV12's.
+var yuyvTarget, nv12Target target
+
 // DevelopDMABuf develops a frame to YUYV in a buffer of the GPU's and returns its dmabuf, for a JPEG
 // encoder to read where it is: nothing comes back through the cores. The descriptor stays the gpu
 // package's; it is valid until the next call, and a caller must be done with it before making one.
 func DevelopDMABuf(raw []byte, w, h, bpl int, tables *[3][2048]uint8, blueFirst bool) (fd, stride int, err error) {
-	r, err := develop(raw, w, h, bpl, tables, blueFirst, 2, 0)
+	return yuyvTarget.develop(raw, w, h, bpl, w, h, tables, blueFirst, 2)
+}
+
+// DevelopNV12 is DevelopDMABuf to NV12, BT.709 limited range, for an H.264 encoder, scaled down
+// to ow x oh; ow must be a multiple of 64. Its buffer is another one than DevelopDMABuf's, under the same rules.
+func DevelopNV12(raw []byte, w, h, bpl, ow, oh int, tables *[3][2048]uint8, blueFirst bool) (fd, stride int, err error) {
+	return nv12Target.develop(raw, w, h, bpl, ow, oh, tables, blueFirst, 4)
+}
+
+func (t *target) develop(raw []byte, w, h, bpl, ow, oh int, tables *[3][2048]uint8, blueFirst bool, mode uint32) (fd, stride int, err error) {
+	r, err := develop(raw, w, h, bpl, ow, oh, tables, blueFirst, mode, 0)
 	if err != nil {
 		return -1, 0, err
 	}
 	mu.Lock()
 	defer mu.Unlock()
 	if r.fd >= 0 {
-		if dmabuf.fd > 0 {
-			unix.Close(dmabuf.fd)
+		if t.fd > 0 {
+			unix.Close(t.fd)
 		}
-		dmabuf.fd, dmabuf.stride, dmabuf.w, dmabuf.h, dmabuf.by = r.fd, int(r.wire.a[1]), w, h, running
+		t.fd, t.stride, t.w, t.h, t.by = r.fd, int(r.wire.a[1]), ow, oh, running
 	}
-	if dmabuf.by != running || dmabuf.w != w || dmabuf.h != h || dmabuf.fd <= 0 {
+	if t.by != running || t.w != ow || t.h != oh || t.fd <= 0 {
 		return -1, 0, errors.New("gpu: no dmabuf for this size")
 	}
-	return dmabuf.fd, dmabuf.stride, nil
+	return t.fd, t.stride, nil
 }
 
 // develop sends a development; out is the out buffer's size, 0 when the result stays on the GPU.
-func develop(raw []byte, w, h, bpl int, tables *[3][2048]uint8, blueFirst bool, mode uint32, out int) (reply, error) {
+func develop(raw []byte, w, h, bpl, ow, oh int, tables *[3][2048]uint8, blueFirst bool, mode uint32, out int) (reply, error) {
 	dev.Lock()
 	defer dev.Unlock()
 	if err := sized(&dev.raw, "techo5-raw", bpl*h); err != nil {
@@ -1233,7 +1246,7 @@ func develop(raw []byte, w, h, bpl int, tables *[3][2048]uint8, blueFirst bool, 
 		fds = []int{dev.raw.fd, dev.tables.fd, dev.out.fd}
 	}
 	mu.Unlock()
-	r, err := do(request{op: opDevelop, a: [7]uint32{uint32(w), uint32(h), uint32(bpl), bf, mode}}, fds)
+	r, err := do(request{op: opDevelop, a: [7]uint32{uint32(w), uint32(h), uint32(bpl), bf, mode, uint32(ow), uint32(oh)}}, fds)
 	if err != nil {
 		return r, err
 	}

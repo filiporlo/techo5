@@ -375,6 +375,11 @@ if [ -n "${JPEG_ENC_MODULE:-}" ]; then
 	modprobe "$JPEG_ENC_MODULE" 2>/dev/null || log "jpeg encoder: $JPEG_ENC_MODULE did not load; the cores encode"
 fi
 
+# The hardware H.264 encoder (H264_ENC_MODULE, device.conf). Not fatal: without it the camera is streamed as JPEGs only.
+if [ -n "${H264_ENC_MODULE:-}" ]; then
+	modprobe "$H264_ENC_MODULE" 2>/dev/null || log "h264 encoder: $H264_ENC_MODULE did not load; no h264 stream"
+fi
+
 # --- Screen: the daemon paints it (feature/display); the bootloader's logo, or the mark above, stays until then.
 # `fbprobe -hold 1m` is still there for a bare-panel check from the console.
 

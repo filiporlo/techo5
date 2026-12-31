@@ -624,8 +624,13 @@ cameras:
         record: -c:v libx264 -preset veryfast -an -f segment -segment_time 10 -segment_format mp4 -reset_timestamps 1 -strftime 1
 ```
 
+A 1st gen Show 5 whose kernel has the MT8163's H.264 encoder serves the camera as H.264 too, beside the JPEGs:
+`rtsp://<device address>:8554/camera/h264`, 960x540 at 25 a second and about 1.2 Mbit/s, with the same
+login and under the same rules. The two viewers are counted over both streams. A recorder keeps it as it is, with
+`-c:v copy`.
+
 A recorder that adds cameras by ONVIF can take it from `http://<device address>:8181/onvif/device_service`
-with the same login: one profile, its stream, and its snapshot while **Camera web access** is on. The
+with the same login: one profile (a second, `h264`, where there is an H.264 stream), its stream, and its snapshot while **Camera web access** is on. The
 snapshot is the camera page's `/camera.jpg`, which takes the same login and lights the green dot while
 it is read. The camera pages (`/camera.jpg` and `/camera.mjpeg`, there while Camera web access is on)
 ask for that login too, so set a camera password before you use them; a browser the setup page has let

@@ -214,6 +214,7 @@ type v4l2Cam struct {
 	// vblank: the sensor's exposure is capped at its frame, which stretch sets to fit the shutter.
 	vblank        bool
 	margin, extra int   // v4l2Spec's
+	frame         int   // the lines a frame has at the least, for a slower rate (pace); 0 is the sensor's own
 	vblankSet     int32 // the VBLANK last written, so an unchanged frame is not written again
 }
 
@@ -369,12 +370,39 @@ func (v *v4l2Cam) exposure(shutter, gain int) {
 	}
 }
 
+// paceFrames is the sensor's own rate, and paceSlowest the slowest it is set to: a stream slower than that takes
+// some of the frames of a faster one, which come evenly enough.
+const (
+	paceFrames  = 30
+	paceSlowest = time.Second / 20
+)
+
+// pacedFrame is the lines of a frame that comes every so often, own being the lines of the sensor's; 0 for its own.
+func pacedFrame(every time.Duration, own int) int {
+	if every > paceSlowest || every <= time.Second/paceFrames {
+		return 0
+	}
+	return int((every*time.Duration(own*paceFrames) + time.Second/2) / time.Second)
+}
+
+// pace has the sensor make a frame every so often where a stream wants a rate a little under its own, so that the
+// stream's pictures are evenly apart; 0 is the sensor's own rate.
+func (v *v4l2Cam) pace(every time.Duration, shutter int) {
+	if !v.vblank {
+		return
+	}
+	if frame := pacedFrame(every, sensor.frameLines+v.extra); frame != v.frame {
+		v.frame = frame
+		v.stretch(shutter, false)
+	}
+}
+
 // stretch sets the frame to fit shutter: never shorter than the sensor's own frame (frameLines), and long
 // enough that shutter plus the driver's margin fits. It is called before the exposure (a longer frame
 // first, so the driver accepts the longer shutter) and after it (a shorter frame only once the shutter
 // is already short), and writes only when the frame changes. growOnly is the call before the exposure.
 func (v *v4l2Cam) stretch(shutter int, growOnly bool) {
-	want, write := nextVblank(v.vblankSet, shutter, v.margin, v.extra, growOnly)
+	want, write := nextVblank(v.vblankSet, max(shutter, v.frame-v.margin), v.margin, v.extra, growOnly)
 	if !write {
 		return
 	}

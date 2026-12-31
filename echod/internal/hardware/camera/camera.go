@@ -437,8 +437,17 @@ func previewShutterLimit(maxShut, frameLines int, checkers, live bool) int {
 	return maxShut
 }
 
+// frameLines is the longest shutter that fits a frame at the rate the sensor is at: longer where it was slowed to a
+// stream's rate (v4l2Cam.pace).
+func (d *device) frameLines() int {
+	if d.v != nil && d.v.frame > 0 {
+		return d.v.frame - d.v.margin
+	}
+	return aeFrame
+}
+
 // gainForShorterShutter trades exposure duration for gain where possible, up to the sensor's 15.5x
-// ceiling. On Checkers a live preview's shutter is one frame period (798 lines): a dark room's usual
+// ceiling. On Checkers a live preview's shutter is one frame period (798 lines at the sensor's own rate): a dark room's usual
 // long exposure (4000 lines at 6x) would want about 30x, so it is held at 15.5x and the live picture is
 // about half as bright as the still, the price of a picture that keeps up with movement.
 func gainForShorterShutter(shutter, gain, limit int) int {
@@ -454,7 +463,10 @@ func gainCap() int {
 }
 
 func (d *device) autoExpose(bayer []byte) {
-	maxShut := previewShutterLimit(aeMaxShut, aeFrame, layout.Checkers(), liveUsers.Load() > 0)
+	if d.v != nil {
+		d.v.pace(time.Duration(liveEvery.Load()), d.shutter)
+	}
+	maxShut := previewShutterLimit(aeMaxShut, d.frameLines(), layout.Checkers(), liveUsers.Load() > 0)
 	if d.shutter > maxShut {
 		// An already-open camera may have settled on a long low-light shutter.
 		// Apply the preview cap immediately, even during the settle delay.
@@ -1204,6 +1216,68 @@ func (f *Frame) GPUYUYV() (fd, stride, w, h int, ok bool) {
 	}
 	return fd, stride, g.w, g.h, true
 }
+
+// GPUNV12 develops the frame at w x h, the sensor's size or smaller, on the GPU as NV12, BT.709 limited range, in a buffer of the GPU's
+// for the H.264 encoder (hardware/h264enc) to read in place: its dmabuf, w bytes a row. A frame with nothing in
+// it (the camera held off) comes out black. The buffer is reused by the next call, as GPUYUYV's is. levels are
+// the video's own, kept from one frame to the next.
+func (f *Frame) GPUNV12(levels *VideoLevels, w, h int) (fd int, err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	g := streamed()
+	raw, tables := f.raw, &blackTables
+	if raw == nil {
+		raw = make([]byte, g.bpl*g.h)
+		levels.frames = 0
+	} else {
+		tables = levels.next(meter(raw), func() *[3][2048]uint8 { return f.level().tables() })
+	}
+	fd, stride, err := gpu.DevelopNV12(raw, g.w, g.h, g.bpl, w, h, tables, sensor.blueFirst)
+	if err != nil {
+		return -1, err
+	}
+	if stride != w {
+		return -1, fmt.Errorf("camera: the GPU's NV12 has %d bytes a row for %d pixels", stride, w)
+	}
+	return fd, nil
+}
+
+// VideoLevels are the tone tables of a video's frames. Measuring a frame's tone costs a core more than all else
+// done for it, and a scene's hardly changes from one to the next: it is measured every levelFrames, and the tables
+// glide from one measurement to the next, so that nothing steps. A frame whose brightness has jumped (the exposure
+// was changed, a light switched) is measured at once, and its tables used as they are.
+type VideoLevels struct {
+	frames         int     // since the last measurement, that one too; 0 before the first
+	metered        float64 // the frame's brightness then
+	from, to, used [3][2048]uint8
+}
+
+const (
+	levelFrames = 5
+	levelJump   = 0.1 // of the brightness
+	levelNoise  = 4   // what brightness may move by in the dark, on the 10-bit scale
+)
+
+// next is the tables for a frame metered so, measure being what makes the frame's own.
+func (l *VideoLevels) next(metered float64, measure func() *[3][2048]uint8) *[3][2048]uint8 {
+	jumped := l.frames == 0 || math.Abs(metered-l.metered) > max(l.metered*levelJump, levelNoise)
+	if jumped || l.frames == levelFrames {
+		l.from, l.to, l.metered, l.frames = l.used, *measure(), metered, 0
+		if jumped {
+			l.from = l.to
+		}
+	}
+	l.frames++
+	for ch := range l.used {
+		for v := range l.used[ch] {
+			l.used[ch][v] = uint8((int(l.from[ch][v])*(levelFrames-l.frames) + int(l.to[ch][v])*l.frames) / levelFrames)
+		}
+	}
+	return &l.used
+}
+
+// blackTables are tone tables that make any level black.
+var blackTables [3][2048]uint8
 
 // rgbaToYUYV is one row of RGBA as YUYV, two pixels a step.
 func rgbaToYUYV(out, src []uint8) {

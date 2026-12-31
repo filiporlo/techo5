@@ -207,7 +207,7 @@ func TestONVIFStatesTheStreamRate(t *testing.T) {
 func onvifStatesRate(t *testing.T, fps int) {
 	t.Helper()
 	want := fmt.Sprintf("<tt:FrameRateLimit>%d</tt:FrameRateLimit>", fps)
-	if p := profileXML("trt:Profile"); !strings.Contains(p, want) {
+	if p := (&Feature{}).profiles()[0].xml("trt:Profile"); !strings.Contains(p, want) {
 		t.Errorf("profile without %s:\n%s", want, p)
 	}
 	f := &Feature{}

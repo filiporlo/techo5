@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/HuskerMinion/techo5/echod/internal/config"
+	"github.com/HuskerMinion/techo5/echod/internal/lib/rtph264"
 	"github.com/HuskerMinion/techo5/echod/internal/lib/rtpjpeg"
 )
 
@@ -69,6 +70,7 @@ type session struct {
 	tries   int
 	authed  bool
 
+	h264    *h264Stream // the stream set up; nil is the JPEG one
 	playing bool
 	stop    func()      // lets the pictures go, while playing
 	ending  atomic.Bool // the session let the pictures go, rather than the camera stopping
@@ -223,14 +225,22 @@ func (s *session) handle(req request) bool {
 		}
 		return s.reply(req, "401 Unauthorized", []string{fmt.Sprintf(`WWW-Authenticate: Digest realm="%s", nonce="%s"`, realm, s.nonce)}, "")
 	}
-	if !ourPath(req.uri) {
+	h264 := s.f.h264At(req.uri)
+	if h264 == nil && !ourPath(req.uri) {
 		return s.reply(req, "404 Not Found", nil, "")
 	}
 	switch req.method {
 	case "DESCRIBE":
-		sdp := "v=0\r\no=- " + randomDigits() + " 1 IN IP4 0.0.0.0\r\ns=TECHO5 camera\r\nc=IN IP4 0.0.0.0\r\nt=0 0\r\n" +
-			"m=video 0 RTP/AVP " + strconv.Itoa(rtpjpeg.PayloadType) + "\r\na=rtpmap:" + strconv.Itoa(rtpjpeg.PayloadType) +
-			" JPEG/" + strconv.Itoa(rtpjpeg.ClockRate) + "\r\na=control:track1\r\n"
+		media := sdpMedia(rtpjpeg.PayloadType, "JPEG", rtpjpeg.ClockRate)
+		if h264 != nil {
+			var err error
+			if media, err = h264.sdp(); err != nil {
+				slog.Warn("camera streaming: the h264 encoder could not be started", "err", err)
+				return s.reply(req, "503 Service Unavailable", nil, "")
+			}
+		}
+		sdp := "v=0\r\no=- " + randomDigits() + " 1 IN IP4 0.0.0.0\r\ns=TECHO5 camera\r\nc=IN IP4 0.0.0.0\r\nt=0 0\r\n" + media +
+			"a=control:track1\r\n"
 		base := strings.TrimSuffix(req.uri, "/") + "/"
 		return s.reply(req, "200 OK", []string{"Content-Type: application/sdp", "Content-Base: " + base}, sdp)
 	case "SETUP":
@@ -238,6 +248,9 @@ func (s *session) handle(req request) bool {
 			// RTP over UDP would be a port per viewer through the firewall: TCP only, which every viewer
 			// that matters falls back to on this answer.
 			return s.reply(req, "461 Unsupported Transport", nil, "")
+		}
+		if !s.playing {
+			s.h264 = h264
 		}
 		if s.id == "" {
 			s.id = randomHex(8)
@@ -248,7 +261,7 @@ func (s *session) handle(req request) bool {
 			return s.reply(req, "454 Session Not Found", nil, "")
 		}
 		if !s.playing {
-			pics, stop, err := s.f.subscribe()
+			send, stop, err := s.subscribe()
 			switch {
 			case errors.Is(err, errFull):
 				return s.reply(req, "453 Not Enough Bandwidth", nil, "")
@@ -260,7 +273,7 @@ func (s *session) handle(req request) bool {
 			if !s.reply(req, "200 OK", []string{"Session: " + s.id, "Range: npt=0.000-"}, "") {
 				return false
 			}
-			go s.send(pics)
+			go s.send(send)
 			return true
 		}
 		return s.reply(req, "200 OK", []string{"Session: " + s.id, "Range: npt=0.000-"}, "")
@@ -277,7 +290,7 @@ func (s *session) handle(req request) bool {
 // send sends the pictures until they end or a write fails. A failed write, or the camera stopping by
 // itself, closes the connection, which ends the session; the session letting them go does not, as its
 // answer to TEARDOWN may still be on the way.
-func (s *session) send(pics <-chan rtpjpeg.Frame) {
+func (s *session) send(pictures func(send func(packets func(seq *uint16, ts, ssrc uint32) [][]byte) bool)) {
 	defer func() {
 		if !s.ending.Load() {
 			_ = s.conn.Close()
@@ -286,15 +299,43 @@ func (s *session) send(pics <-chan rtpjpeg.Frame) {
 	ssrc := binary.BigEndian.Uint32(randomBytes(4))
 	seq := binary.BigEndian.Uint16(randomBytes(2))
 	start := time.Now()
-	for pic := range pics {
-		ts := rtpClock(time.Since(start))
-		for _, p := range pic.Packets(&seq, ts, ssrc, mtu) {
+	pictures(func(packets func(seq *uint16, ts, ssrc uint32) [][]byte) bool {
+		for _, p := range packets(&seq, rtpClock(time.Since(start)), ssrc) {
 			if !s.write(p) {
 				_ = s.conn.Close()
+				return false
+			}
+		}
+		return true
+	})
+}
+
+// subscribe starts the pictures of the stream the session set up. pictures hands each one's packets to send until
+// they end or send fails.
+func (s *session) subscribe() (pictures func(send func(packets func(seq *uint16, ts, ssrc uint32) [][]byte) bool), stop func(), err error) {
+	if s.h264 != nil {
+		pics, stop, err := s.f.subscribeH264(s.h264)
+		return func(send func(func(*uint16, uint32, uint32) [][]byte) bool) {
+			for pic := range pics {
+				if !send(func(seq *uint16, ts, ssrc uint32) [][]byte { return rtph264.Packets(pic.NALs, seq, ts, ssrc, mtu) }) {
+					return
+				}
+			}
+		}, stop, err
+	}
+	pics, stop, err := s.f.subscribe()
+	return func(send func(func(*uint16, uint32, uint32) [][]byte) bool) {
+		for pic := range pics {
+			if !send(func(seq *uint16, ts, ssrc uint32) [][]byte { return pic.Packets(seq, ts, ssrc, mtu) }) {
 				return
 			}
 		}
-	}
+	}, stop, err
+}
+
+// sdpMedia is a stream's lines in the description, up to its own parameters.
+func sdpMedia(payload int, codec string, clock int) string {
+	return fmt.Sprintf("m=video 0 RTP/AVP %d\r\na=rtpmap:%d %s/%d\r\n", payload, payload, codec, clock)
 }
 
 // write sends one RTP packet, framed for the RTSP connection.

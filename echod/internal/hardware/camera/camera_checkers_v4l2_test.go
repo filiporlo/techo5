@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 // The 1st gen Show 5 on its mainline kernel: the OV9734's chain by name. No unit has run it yet.
@@ -67,6 +68,12 @@ func TestCheckersV4L2(t *testing.T) {
 		got, set := nextVblank(tc.cur, tc.shutter, checkersV4L2.margin, checkersV4L2.extra, tc.grow)
 		if got != tc.want || set != tc.wantSet {
 			t.Errorf("cur %d shutter %d grow %v: got %d %v, want %d %v", tc.cur, tc.shutter, tc.grow, got, set, tc.want, tc.wantSet)
+		}
+	}
+	// 25 a second is a frame of 802*30/25 lines; the sensor's own rate, and slower streams, leave it alone.
+	for every, want := range map[time.Duration]int{0: 0, time.Second / 30: 0, time.Second / 25: 962, time.Second / 15: 0} {
+		if got := pacedFrame(every, 802); got != want {
+			t.Errorf("a frame every %v: %d lines, want %d", every, got, want)
 		}
 	}
 	// The sensor on 4.9 (and the Show 8, which shares it) stays off V4L2; the test host is neither.

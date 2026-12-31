@@ -28,6 +28,10 @@ func camStreamSection(w http.ResponseWriter, token string) {
 	case c.On:
 		state = tr("web_camstream_is_waiting")
 	}
+	h264 := ""
+	if camstream.OffersH264() {
+		h264 = `<p class="note">H.264: rtsp://…:` + camstream.Port + camstream.PathH264 + `</p>`
+	}
 	sectionOpen(w, "camstream", tr("web_camstream_title"), camStreamSummary(c)...)
 	fmt.Fprint(w, `<form method="post" action="/setup/save">`)
 	hidden(w, token, "camstream")
@@ -35,11 +39,11 @@ func camStreamSection(w http.ResponseWriter, token string) {
 	 <label for="csuser">%s</label>
 	 <input id="csuser" name="user" value="%s" placeholder="%s" autocomplete="off">
 	 %s
-	 <p class="note">%s</p>
+	 <p class="note">%s</p>%s
 	 <p><button type="submit">%s</button></p></form>`,
 		state, tr("web_camstream_user"), html.EscapeString(user), config.DefaultCamStreamUser,
 		secretField("cspass", trf("web_camstream_password_d", camstream.MinPass), "pass", c.Pass != "", ""),
-		trf("web_camstream_note_s_s", camstream.Port, camstream.Path), tr("web_save"))
+		trf("web_camstream_note_s_s", camstream.Port, camstream.Path), h264, tr("web_save"))
 	sectionClose(w)
 }
 

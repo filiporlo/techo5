@@ -65,7 +65,9 @@ enum {
 				// YUYV left in a linear buffer of the GPU's whose dmabuf the reply carries the
 				// first time (a[0] 1 when it does, a[1] its stride), for a JPEG encoder to read in
 				// place: on these SoCs the CPU reads GPU memory uncached, about 160 MB/s, so a
-				// picture read back costs more than developing it.
+				// picture read back costs more than developing it; 4 NV12 left there likewise, rows
+				// of w bytes, BT.709 limited range, for an H.264 encoder, at a[5] x a[6] (0: the
+				// frame's size). Its width is a multiple of 64, so that no row is padded.
 	OP_BLANK = 6,		// a[0]: 1 off, 0 on
 	OP_COLOR = 8,		// the display pipeline's own color blocks (CCORR and GAMMA, as the CRTC's CTM and
 				// GAMMA_LUT): a[0] bit 0 a matrix is given, else the identity; bit 1 curves are given,
@@ -448,6 +450,74 @@ static const char *fs_yuyv =
 	"  gl_FragColor = vec4(y0, cb, y1, cr);\n"
 	"}\n";
 
+// The camera as NV12, a video's picture, in two passes with a third of the texture reads of the passes above: a
+// full-size picture many times a second is more than they have time for. Cells: a texel for each 2x2 Bayer cell,
+// its four samples unpacked as fs_unpack does and put through the tone tables at once, so eight bits hold them.
+static const char *fs_cells =
+	"precision highp float;\n"
+	"varying highp vec2 uv;\n"
+	"uniform sampler2D raw;\n"
+	"uniform sampler2D tables;\n"
+	"uniform vec2 size;\n"		// w, h in pixels
+	"uniform float bpl;\n"
+	"uniform float bluefirst;\n"
+	"float byte(float b, float y) { return floor(texture2D(raw, vec2((b + 0.5) / bpl, y)).r * 255.0 + 0.5); }\n"
+	"float lut(float row, float v) { return texture2D(tables, vec2((2.0 * v + 0.5) / 2048.0, (row + 0.5) / 3.0)).r; }\n"
+	// two samples of a row, from the three bytes they are in
+	"vec2 two(float b, float p, float y) {\n"
+	"  y = (y + 0.5) / size.y;\n"
+	"  float b0 = byte(b, y), b1 = byte(b + 1.0, y), b2 = byte(b + 2.0, y);\n"
+	"  return vec2(floor(b0 / p) + mod(b1, 4.0 * p) * (256.0 / p), floor(b1 / (4.0 * p)) + mod(b2, 16.0 * p) * (64.0 / p));\n"
+	"}\n"
+	"void main() {\n"
+	"  float x = floor(uv.x * size.x * 0.5), y = floor(uv.y * size.y * 0.5) * 2.0;\n"
+	"  float grp = floor(x * 0.5), second = x - grp * 2.0;\n"
+	"  float b = grp * 5.0 + second * 2.0, p = 1.0 + second * 15.0;\n"
+	"  vec2 s = two(b, p, y), t = two(b, p, y + 1.0);\n"
+	"  float first = bluefirst * 2.0;\n"
+	"  gl_FragColor = vec4(lut(first, s.x), lut(1.0, s.y), lut(1.0, t.x), lut(2.0 - first, t.y));\n"
+	"}\n";
+
+// Cells to NV12, at any size up to the sensor's: each output texel is four bytes of it, so it is drawn w/4 x h*3/2,
+// the Y rows and then the Cb Cr ones. BT.709 limited range, what a video player takes a picture of this size for. A
+// cell is (first, green, green, last), first and last being red and blue or the other way round. A pixel's green is
+// the average of both green samples read (linearly filtered) where it is; the other two colors come with those
+// reads, half a pixel of the sensor's off, which a smaller picture does not show. A pair's chroma is read where its
+// 2x2 pixels meet.
+static const char *fs_dev_nv12 =
+	"precision mediump float;\n"
+	"varying highp vec2 uv;\n"
+	"uniform sampler2D cells;\n"
+	"uniform highp vec2 size;\n"	// the sensor's w, h
+	"uniform highp vec2 osize;\n"	// the picture's
+	"uniform float bluefirst;\n"
+	// p is a place in the picture, off how far off a cell's center the sample wanted is, in the sensor's pixels
+	"vec4 cell(highp vec2 p, highp vec2 off) { return texture2D(cells, p / osize - off / size); }\n"
+	"float luma(highp float x, highp float y) {\n"
+	"  highp vec2 p = vec2(x, y) + 0.5;\n"
+	"  vec4 a = cell(p, vec2(0.5, -0.5)), b = cell(p, vec2(-0.5, 0.5));\n"
+	"  vec2 fl = a.xw + b.xw;\n"
+	"  vec2 rb = bluefirst > 0.5 ? fl.yx : fl;\n"
+	"  return rb.x * 0.091293 + (a.y + b.z) * 0.307116 + rb.y * 0.031004 + 16.0 / 255.0;\n"
+	"}\n"
+	"vec2 chroma(highp float x, highp float y) {\n"
+	"  highp vec2 p = vec2(x, y) + 1.0;\n"
+	"  vec2 fl = vec2(cell(p, vec2(-0.5)).x, cell(p, vec2(0.5)).w);\n"
+	"  vec2 green = cell(p, vec2(0.0)).yz;\n"
+	"  vec2 rb = bluefirst > 0.5 ? fl.yx : fl;\n"
+	"  return rb.x * vec2(-0.100644, 0.439216) + (green.x + green.y) * vec2(-0.169286, -0.199471) +\n"
+	"    rb.y * vec2(0.439216, -0.040274) + 128.0 / 255.0;\n"
+	"}\n"
+	"void main() {\n"
+	"  highp float x = floor(uv.x * osize.x * 0.25) * 4.0, y = floor(uv.y * osize.y * 1.5);\n"
+	"  if (y < osize.y) {\n"
+	"    gl_FragColor = vec4(luma(x, y), luma(x + 1.0, y), luma(x + 2.0, y), luma(x + 3.0, y));\n"
+	"  } else {\n"
+	"    y = (y - osize.y) * 2.0;\n"
+	"    gl_FragColor = vec4(chroma(x, y), chroma(x + 2.0, y));\n"
+	"  }\n"
+	"}\n";
+
 // YUV 4:2:0, one plane a pass: each output texel is four bytes of the plane, so a plane of pw x ph
 // bytes is drawn pw/4 x ph and read back as it is. plane 0 is Y; 1 and 2 are Cb and Cr, each the
 // average of a 2x2 block of pixels. BT.601 full range, as JFIF has it.
@@ -587,16 +657,20 @@ static struct {
 	double fx_t0, fx_every, fx_until;
 
 	// camera
-	GLuint p_unpack, p_develop, p_yuyv, p_planar;
+	GLuint p_unpack, p_develop, p_yuyv, p_planar, p_cells, p_dev_nv12;
+	GLuint cell_tex, cell_fbo;	// the camera's Bayer cells, on the way to NV12
+	uint32_t cell_w, cell_h;
 	struct shm raw, tables, out;
 	GLuint raw_tex, tab_tex, smp_tex, rgb_tex, yuyv_tex, smp_fbo, rgb_fbo, yuyv_fbo;
 	GLuint plane_tex[3], plane_fbo[3];
 	uint32_t plw, plh; // the size the plane targets were made for
-	// the dmabuf YUYV target, for its size
-	struct gbm_bo *dma_bo;
-	EGLImageKHR dma_img;
-	GLuint dma_tex, dma_fbo;
-	uint32_t dma_w, dma_h;
+	// the dmabuf targets of YUYV and of NV12, each for its size
+	struct dma {
+		struct gbm_bo *bo;
+		EGLImageKHR img;
+		GLuint tex, fbo;
+		uint32_t w, h;
+	} dma_yuyv, dma_nv12;
 	uint32_t dw, dh, dbpl;
 } g = { .drm = -1, .canvas.fd = -1, .frame.fd = -1, .mm.fd = -1, .mmk.fd = -1, .mm_out.fd = -1, .raw.fd = -1, .tables.fd = -1, .out.fd = -1,
 	.color.fd = -1, .gain = 1, .fb = -1, .page.fd = -1, .fx_params.fd = -1,
@@ -721,8 +795,11 @@ static int gl_start(void)
 	g.p_unpack = program(vs_quad, "", fs_unpack);
 	g.p_develop = program(vs_quad, "", fs_develop);
 	g.p_yuyv = program(vs_quad, "", fs_yuyv);
+	g.p_cells = program(vs_quad, "", fs_cells);
+	g.p_dev_nv12 = program(vs_quad, "", fs_dev_nv12);
 	g.p_planar = program(vs_quad, "", fs_planar);
-	if (!panel_program(0, 0) || !panel_program(1, 0) || !g.p_unpack || !g.p_develop || !g.p_yuyv || !g.p_planar)
+	if (!panel_program(0, 0) || !panel_program(1, 0) || !g.p_unpack || !g.p_develop || !g.p_yuyv || !g.p_planar || !g.p_cells ||
+	    !g.p_dev_nv12)
 		return -EINVAL;
 	// The lift's variants now, not at its first step: a step has half a second (echod's liftWait), and a
 	// compile on a cold shader cache on the T720 can take a good part of that. A failure here is left to
@@ -2656,26 +2733,26 @@ static int target(GLuint *tex, GLuint *fbo, uint32_t w, uint32_t h)
 	return glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE ? 0 : -EINVAL;
 }
 
-// dma_target makes the linear buffer a YUYV picture of w x h is drawn into, w/2 x h RGBA texels
-// whose bytes in memory are R, G, B, A (DRM's ABGR8888), and exports it as a dmabuf.
-static int dma_target(uint32_t w, uint32_t h, int *fd, uint32_t *stride)
+// dma_target makes the linear buffer a YUYV or NV12 picture is drawn into, w x h RGBA texels whose bytes in
+// memory are R, G, B, A (DRM's ABGR8888), and exports it as a dmabuf.
+static int dma_target(struct dma *t, uint32_t w, uint32_t h, int *fd, uint32_t *stride)
 {
 	*fd = -1;
-	if (g.dma_bo && g.dma_w == w && g.dma_h == h)
+	if (t->bo && t->w == w && t->h == h)
 		return 0;
-	if (g.dma_bo) {
-		glDeleteFramebuffers(1, &g.dma_fbo);
-		glDeleteTextures(1, &g.dma_tex);
-		destroy_image(g.dpy, g.dma_img);
-		gbm_bo_destroy(g.dma_bo);
-		g.dma_bo = NULL;
+	if (t->bo) {
+		glDeleteFramebuffers(1, &t->fbo);
+		glDeleteTextures(1, &t->tex);
+		destroy_image(g.dpy, t->img);
+		gbm_bo_destroy(t->bo);
+		t->bo = NULL;
 	}
-	struct gbm_bo *bo = gbm_bo_create(g.gbm, w / 2, h, GBM_FORMAT_ABGR8888, GBM_BO_USE_RENDERING | GBM_BO_USE_LINEAR);
+	struct gbm_bo *bo = gbm_bo_create(g.gbm, w, h, GBM_FORMAT_ABGR8888, GBM_BO_USE_RENDERING | GBM_BO_USE_LINEAR);
 	if (!bo)
 		return -ENOMEM;
 	int dfd = gbm_bo_get_fd(bo);
 	EGLint attrs[] = {
-		EGL_WIDTH, (EGLint)(w / 2), EGL_HEIGHT, (EGLint)h,
+		EGL_WIDTH, (EGLint)w, EGL_HEIGHT, (EGLint)h,
 		EGL_LINUX_DRM_FOURCC_EXT, GBM_FORMAT_ABGR8888,
 		EGL_DMA_BUF_PLANE0_FD_EXT, dfd,
 		EGL_DMA_BUF_PLANE0_OFFSET_EXT, 0,
@@ -2692,40 +2769,96 @@ static int dma_target(uint32_t w, uint32_t h, int *fd, uint32_t *stride)
 		gbm_bo_destroy(bo);
 		return -EINVAL;
 	}
-	glGenTextures(1, &g.dma_tex);
-	glBindTexture(GL_TEXTURE_2D, g.dma_tex);
+	glGenTextures(1, &t->tex);
+	glBindTexture(GL_TEXTURE_2D, t->tex);
 	image_texture(GL_TEXTURE_2D, img);
-	glGenFramebuffers(1, &g.dma_fbo);
-	glBindFramebuffer(GL_FRAMEBUFFER, g.dma_fbo);
-	glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, g.dma_tex, 0);
+	glGenFramebuffers(1, &t->fbo);
+	glBindFramebuffer(GL_FRAMEBUFFER, t->fbo);
+	glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t->tex, 0);
 	if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
 		glBindFramebuffer(GL_FRAMEBUFFER, 0);
-		glDeleteFramebuffers(1, &g.dma_fbo);
-		glDeleteTextures(1, &g.dma_tex);
-		g.dma_fbo = g.dma_tex = 0;
+		glDeleteFramebuffers(1, &t->fbo);
+		glDeleteTextures(1, &t->tex);
+		t->fbo = t->tex = 0;
 		destroy_image(g.dpy, img);
 		gbm_bo_destroy(bo);
 		close(dfd);
 		return -EINVAL;
 	}
-	g.dma_bo = bo, g.dma_img = img, g.dma_w = w, g.dma_h = h;
+	t->bo = bo, t->img = img, t->w = w, t->h = h;
 	*fd = dfd;
 	*stride = gbm_bo_get_stride(bo);
 	return 0;
 }
 
+// develop_nv12 is mode 4, once the raw frame and the tables are uploaded and bound to units 0 and 1.
+static int develop_nv12(uint32_t w, uint32_t h, uint32_t bpl, uint32_t bluefirst, uint32_t ow, uint32_t oh,
+			struct rep *out, int *out_fd)
+{
+	struct dma *t = &g.dma_nv12;
+	GLuint p = g.p_dev_nv12;
+	uint32_t stride = 0;
+	int err;
+	double t0 = debug ? now_ms() : 0, t1 = 0;
+	glActiveTexture(GL_TEXTURE2); // what is made below is bound to it, not over the tables
+	// The encoder counts the chroma of whole macroblocks, and reads a little past a width that is no multiple of 128.
+	if ((err = dma_target(t, ow / 4, oh + (oh + 15) / 16 * 8 + (ow % 128 ? 1 : 0), out_fd, &stride)))
+		return err;
+	if (*out_fd >= 0)
+		out->a[0] = 1, out->a[1] = stride;
+	if (w != g.cell_w || h != g.cell_h) {
+		if ((err = target(&g.cell_tex, &g.cell_fbo, w / 2, h / 2)))
+			return err;
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+		g.cell_w = w, g.cell_h = h;
+	}
+	glActiveTexture(GL_TEXTURE0);
+	glBindTexture(GL_TEXTURE_2D, g.raw_tex);
+	glBindFramebuffer(GL_FRAMEBUFFER, g.cell_fbo);
+	glViewport(0, 0, w / 2, h / 2);
+	glUseProgram(g.p_cells);
+	glUniform1i(glGetUniformLocation(g.p_cells, "raw"), 0);
+	glUniform1i(glGetUniformLocation(g.p_cells, "tables"), 1);
+	glUniform2f(glGetUniformLocation(g.p_cells, "size"), w, h);
+	glUniform1f(glGetUniformLocation(g.p_cells, "bpl"), bpl);
+	glUniform1f(glGetUniformLocation(g.p_cells, "bluefirst"), bluefirst);
+	quad();
+	if (debug) {
+		glFinish();
+		t1 = now_ms();
+	}
+	glBindFramebuffer(GL_FRAMEBUFFER, t->fbo);
+	glViewport(0, 0, ow / 4, oh / 2 * 3);
+	glUseProgram(p);
+	glBindTexture(GL_TEXTURE_2D, g.cell_tex);
+	glUniform1i(glGetUniformLocation(p, "cells"), 0);
+	glUniform2f(glGetUniformLocation(p, "size"), w, h);
+	glUniform2f(glGetUniformLocation(p, "osize"), ow, oh);
+	glUniform1f(glGetUniformLocation(p, "bluefirst"), bluefirst);
+	quad();
+	glFinish(); // the encoder reads it as soon as the reply is out
+	if (debug)
+		say("develop %ux%u nv12: cells %.1f ms, nv12 %.1f ms", w, h, t1 - t0, now_ms() - t1);
+	glBindFramebuffer(GL_FRAMEBUFFER, 0);
+	return glGetError() == GL_NO_ERROR ? 0 : -EIO;
+}
+
 static int develop(struct req *r, int fds[3], struct rep *out, int *out_fd)
 {
 	uint32_t w = r->a[0], h = r->a[1], bpl = r->a[2], bluefirst = r->a[3], mode = r->a[4];
+	uint32_t ow = r->a[5] ? r->a[5] : w, oh = r->a[6] ? r->a[6] : h;
 	int err;
-	if (mode > 3 || !side_ok(w) || !side_ok(h) || bpl == 0 || bpl > 2 * MAX_SIDE ||
-	    (uint64_t)bpl * 4 < (uint64_t)w * 5 || w % 8 || h % 2)
+	if (mode > 4 || !side_ok(w) || !side_ok(h) || bpl == 0 || bpl > 2 * MAX_SIDE ||
+	    (uint64_t)bpl * 4 < (uint64_t)w * 5 || w % 8 || h % 2 ||
+	    (mode == 4 && (ow % 64 || oh % 2 || ow > w || oh > h)))
 		return -EINVAL;
+	bool stays = mode == 2 || mode == 4; // the result stays on the GPU
 	uint64_t need = mode == 0 ? (uint64_t)w * h * 4 : mode == 3 ? (uint64_t)w * h * 3 / 2 : (uint64_t)w * h * 2;
 	if ((err = shm_take(&g.raw, &fds[0], (uint64_t)bpl * h)) || (err = shm_take(&g.tables, &fds[1], 3 * 2048)))
 		return err;
 	// The out buffer is taken whenever it is passed, used or not, so a later read-back finds it mapped.
-	if ((fds[2] >= 0 || mode != 2) && (err = shm_take(&g.out, &fds[2], mode == 2 ? 1 : need)))
+	if ((fds[2] >= 0 || !stays) && (err = shm_take(&g.out, &fds[2], stays ? 1 : need)))
 		return err;
 	if (!eglMakeCurrent(g.dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, g.ctx))
 		return -EIO;
@@ -2751,6 +2884,8 @@ static int develop(struct req *r, int fds[3], struct rep *out, int *out_fd)
 	glTexImage2D(GL_TEXTURE_2D, 0, GL_LUMINANCE, 2048, 3, 0, GL_LUMINANCE, GL_UNSIGNED_BYTE, g.tables.p);
 
 	glDisable(GL_BLEND);
+	if (mode == 4)
+		return develop_nv12(w, h, bpl, bluefirst, ow, oh, out, out_fd);
 	glBindFramebuffer(GL_FRAMEBUFFER, g.smp_fbo);
 	glViewport(0, 0, w, h);
 	glUseProgram(g.p_unpack);
@@ -2779,11 +2914,11 @@ static int develop(struct req *r, int fds[3], struct rep *out, int *out_fd)
 	if (mode == 1 || mode == 2) {
 		if (mode == 2) {
 			uint32_t stride = 0;
-			if ((err = dma_target(w, h, out_fd, &stride)))
+			if ((err = dma_target(&g.dma_yuyv, w / 2, h, out_fd, &stride)))
 				return err;
 			if (*out_fd >= 0)
 				out->a[0] = 1, out->a[1] = stride;
-			glBindFramebuffer(GL_FRAMEBUFFER, g.dma_fbo);
+			glBindFramebuffer(GL_FRAMEBUFFER, g.dma_yuyv.fbo);
 		} else {
 			glBindFramebuffer(GL_FRAMEBUFFER, g.yuyv_fbo);
 		}

@@ -2,10 +2,11 @@
 // record it like any other camera: rtsp://<device>:8554/camera, with a login. A recorder that adds cameras
 // by ONVIF finds the stream through onvif.go.
 //
-// The device has no video encoder, so the stream is JPEGs, carried as RTP/JPEG (lib/rtpjpeg), which ffmpeg
+// Most devices have no video encoder, so the stream is JPEGs, carried as RTP/JPEG (lib/rtpjpeg), which ffmpeg
 // and everything built on it reads. Each picture is encoded once, at most maxFPS a second, and sent to
 // every viewer. On the 2nd gen Show 8 whose kernel has the MT8183's JPEG encoder (hardware/jpegenc), the
-// encoder makes them instead of the cores, at most hwFPS a second (hwStream). RTP goes over the RTSP connection itself (TCP, interleaved): one port to let through, and
+// encoder makes them instead of the cores, at most hwFPS a second (hwStream). On the 1st gen Show 5 whose
+// kernel has the MT8163's H.264 encoder there is an H.264 stream beside it, /camera/h264 (h264.go). RTP goes over the RTSP connection itself (TCP, interleaved): one port to let through, and
 // nothing to lose on Wi-Fi.
 //
 // Off on a new device, and never on without a password: a camera that anybody on the network could watch
@@ -91,6 +92,9 @@ type Feature struct {
 	// available is whether the device has a camera to stream; replaced in tests.
 	available func() bool
 
+	// h264 are the H.264 streams; none on a device without the encoder. Replaced in tests.
+	h264 []*h264Stream
+
 	// Changed fires when somebody starts or stops watching.
 	Changed hook.Hook[struct{}]
 
@@ -138,6 +142,7 @@ func build() *Feature {
 		waiting:   map[string]int{},
 		since:     map[net.Conn]waiter{},
 		subs:      map[chan rtpjpeg.Frame]struct{}{},
+		h264:      h264Streams(deviceH264()),
 	}
 	f.discovery = &esphome.Switch{
 		Base: esphome.Base{ObjectID: "camera_discovery", Name: "Camera discovery (ONVIF)", Icon: "mdi:access-point-network",
@@ -264,7 +269,7 @@ func Watching() bool { return Get().watching() }
 func (f *Feature) watching() bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return len(f.subs) > 0 || f.pages > 0
+	return f.viewers() > 0 || f.pages > 0
 }
 
 // wanted is whether the camera is to be served: on, with a password, on a device with a camera.
@@ -445,9 +450,9 @@ func (f *Feature) subscribe() (<-chan rtpjpeg.Frame, func(), error) {
 	f.startMu.Lock()
 	defer f.startMu.Unlock()
 	f.mu.Lock()
-	n := len(f.subs)
+	n, all := len(f.subs), f.viewers()
 	f.mu.Unlock()
-	if n >= maxViewers {
+	if all >= maxViewers {
 		return nil, nil, errFull
 	}
 	if n == 0 {

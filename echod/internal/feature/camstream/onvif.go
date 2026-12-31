@@ -148,7 +148,9 @@ func (f *Feature) answer(op, profile, host string, media bool) (string, bool) {
 	deviceURL := "http://" + net.JoinHostPort(host, strconv.Itoa(web.Port)) + devicePath
 	mediaURL := "http://" + net.JoinHostPort(host, strconv.Itoa(web.Port)) + mediaPath
 	streamURL := "rtsp://" + net.JoinHostPort(host, Port) + Path
-	if profile != "" && profile != "main" && (op == "GetStreamUri" || op == "GetSnapshotUri" || op == "GetProfile") {
+	if v := f.h264Profile(profile); v != nil {
+		streamURL = "rtsp://" + net.JoinHostPort(host, Port) + v.path
+	} else if profile != "" && profile != "main" && (op == "GetStreamUri" || op == "GetSnapshotUri" || op == "GetProfile") {
 		return "", false
 	}
 	switch op {
@@ -177,7 +179,7 @@ func (f *Feature) answer(op, profile, host string, media bool) (string, bool) {
 		if media {
 			return `<trt:GetServiceCapabilitiesResponse><trt:Capabilities SnapshotUri="` +
 				strconv.FormatBool(config.Get().Security.Camera) + `" Rotation="false">` +
-				`<trt:ProfileCapabilities MaximumNumberOfProfiles="1"/>` +
+				`<trt:ProfileCapabilities MaximumNumberOfProfiles="` + strconv.Itoa(len(f.profiles())) + `"/>` +
 				`<trt:StreamingCapabilities RTPMulticast="false" RTP_TCP="true" RTP_RTSP_TCP="true"/>` +
 				`</trt:Capabilities></trt:GetServiceCapabilitiesResponse>`, true
 		}
@@ -213,9 +215,19 @@ func (f *Feature) answer(op, profile, host string, media bool) (string, bool) {
 			strconv.FormatBool(!fixed) + `</tt:DHCP></tt:Config></tt:IPv4>
 </tds:NetworkInterfaces></tds:GetNetworkInterfacesResponse>`, true
 	case "GetProfiles":
-		return `<trt:GetProfilesResponse>` + profileXML("trt:Profiles") + `</trt:GetProfilesResponse>`, true
+		var b strings.Builder
+		for _, p := range f.profiles() {
+			b.WriteString(p.xml("trt:Profiles"))
+		}
+		return `<trt:GetProfilesResponse>` + b.String() + `</trt:GetProfilesResponse>`, true
 	case "GetProfile":
-		return `<trt:GetProfileResponse>` + profileXML("trt:Profile") + `</trt:GetProfileResponse>`, true
+		p := f.profiles()[0]
+		for _, q := range f.profiles() {
+			if q.token == profile {
+				p = q
+			}
+		}
+		return `<trt:GetProfileResponse>` + p.xml("trt:Profile") + `</trt:GetProfileResponse>`, true
 	case "GetVideoSources":
 		w, h := size()
 		return fmt.Sprintf(`<trt:GetVideoSourcesResponse><trt:VideoSources token="camera"><tt:Framerate>%d</tt:Framerate>
@@ -266,17 +278,45 @@ func scope(s string) string {
 	return `<tds:Scopes><tt:ScopeDef>Fixed</tt:ScopeDef><tt:ScopeItem>` + html.EscapeString(s) + `</tt:ScopeItem></tds:Scopes>`
 }
 
-// profileXML is the one profile: the camera, as JPEG.
-func profileXML(tag string) string {
+// profile is a stream as a recorder is told of it.
+type profile struct {
+	token, codec         string
+	encoding             string // the encoding, and what is said of it alone
+	h264                 string // the encoding's profile, where that is H264
+	w, h                 int
+	quality, fps         int
+	bitrate, betweenKeys int
+}
+
+// profiles are the streams there are: the camera as JPEG and, on a device with an encoder for it, the H.264 ones.
+func (f *Feature) profiles() []profile {
 	w, h := size()
-	return fmt.Sprintf(`<%s token="main" fixed="true"><tt:Name>main</tt:Name>
+	all := []profile{{token: "main", codec: "jpeg", encoding: "JPEG", w: w, h: h, quality: quality, fps: streamFPS()}}
+	for _, v := range f.h264 {
+		c := v.config
+		h264 := "High"
+		if c.Baseline {
+			h264 = "Baseline"
+		}
+		all = append(all, profile{token: v.token, codec: v.token, encoding: "H264", h264: h264, w: c.W, h: c.H, quality: quality,
+			fps: c.FPS, bitrate: c.Bitrate / 1000, betweenKeys: c.GOP})
+	}
+	return all
+}
+
+func (p profile) xml(tag string) string {
+	own := ""
+	if p.encoding == "H264" {
+		own = fmt.Sprintf("<tt:H264><tt:GovLength>%d</tt:GovLength><tt:H264Profile>%s</tt:H264Profile></tt:H264>", p.betweenKeys, p.h264)
+	}
+	return fmt.Sprintf(`<%s token="%s" fixed="true"><tt:Name>%s</tt:Name>
 <tt:VideoSourceConfiguration token="camera"><tt:Name>camera</tt:Name><tt:UseCount>1</tt:UseCount>
 <tt:SourceToken>camera</tt:SourceToken><tt:Bounds x="0" y="0" width="%d" height="%d"/></tt:VideoSourceConfiguration>
-<tt:VideoEncoderConfiguration token="jpeg"><tt:Name>jpeg</tt:Name><tt:UseCount>1</tt:UseCount>
-<tt:Encoding>JPEG</tt:Encoding><tt:Resolution><tt:Width>%d</tt:Width><tt:Height>%d</tt:Height></tt:Resolution>
+<tt:VideoEncoderConfiguration token="%s"><tt:Name>%s</tt:Name><tt:UseCount>1</tt:UseCount>
+<tt:Encoding>%s</tt:Encoding><tt:Resolution><tt:Width>%d</tt:Width><tt:Height>%d</tt:Height></tt:Resolution>
 <tt:Quality>%d</tt:Quality><tt:RateControl><tt:FrameRateLimit>%d</tt:FrameRateLimit><tt:EncodingInterval>1</tt:EncodingInterval>
-<tt:BitrateLimit>0</tt:BitrateLimit></tt:RateControl><tt:SessionTimeout>PT60S</tt:SessionTimeout></tt:VideoEncoderConfiguration>
-</%s>`, tag, w, h, w, h, quality, streamFPS(), tag)
+<tt:BitrateLimit>%d</tt:BitrateLimit></tt:RateControl>%s<tt:SessionTimeout>PT60S</tt:SessionTimeout></tt:VideoEncoderConfiguration>
+</%s>`, tag, p.token, p.token, p.w, p.h, p.codec, p.codec, p.encoding, p.w, p.h, p.quality, p.fps, p.bitrate, own, tag)
 }
 
 // tokenOK is whether a request's UsernameToken is the stream's login, as a digest made within skew of now,
